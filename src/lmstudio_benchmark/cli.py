@@ -112,6 +112,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
     report_parser.set_defaults(handler=handle_report)
 
+    sanitize_parser = subparsers.add_parser(
+        "sanitize",
+        help="Remove reasoning/thinking tag content from existing run outputs and rebuild their artifacts.",
+    )
+    sanitize_parser.add_argument(
+        "--runs-dir",
+        type=Path,
+        default=ROOT_DIR / "runs",
+        help="Directory containing prior run folders.",
+    )
+    sanitize_parser.add_argument(
+        "--run-dir",
+        action="append",
+        dest="run_dirs",
+        type=Path,
+        help="Specific run directory to sanitize. Can be passed multiple times.",
+    )
+    sanitize_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Only report which runs would be updated.",
+    )
+    sanitize_parser.set_defaults(handler=handle_sanitize)
+
     return parser
 
 
@@ -386,8 +410,14 @@ def extract_message_text(payload: dict[str, Any]) -> tuple[str, str | None]:
     return cleanup_translation_output(content), finish_reason
 
 
+def strip_thinking_tags(content: str) -> str:
+    without_closed_blocks = re.sub(r"<think\b[^>]*>.*?</think>", "", content, flags=re.IGNORECASE | re.DOTALL)
+    without_open_blocks = re.sub(r"<think\b[^>]*>.*$", "", without_closed_blocks, flags=re.IGNORECASE | re.DOTALL)
+    return without_open_blocks
+
+
 def cleanup_translation_output(content: str) -> str:
-    cleaned = content.strip()
+    cleaned = strip_thinking_tags(content).strip()
     normalized_lines = [line.strip() for line in cleaned.splitlines()]
     if normalized_lines and normalized_lines[0].lower().startswith("segment id:"):
         normalized_lines = normalized_lines[1:]
@@ -671,6 +701,94 @@ def write_excel(path: Path, summary: dict[str, Any], records: list[dict[str, Any
     workbook.save(path)
 
 
+def load_jsonl(path: Path) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        payload = json.loads(stripped)
+        if isinstance(payload, dict):
+            records.append(payload)
+    return records
+
+
+def write_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
+    with path.open("w", encoding="utf-8") as handle:
+        for record in records:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def sanitize_run_record(record: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    sanitized = dict(record)
+    changed = False
+
+    for field in ("translation_text", "reference_translation_text"):
+        current_value = sanitized.get(field)
+        if isinstance(current_value, str):
+            cleaned_value = cleanup_translation_output(current_value)
+            if cleaned_value != current_value:
+                sanitized[field] = cleaned_value
+                changed = True
+
+    translation_text = str(sanitized.get("translation_text") or "")
+    reference_text = str(sanitized.get("reference_translation_text") or "")
+    output_chars = len(translation_text)
+    reference_output_chars = len(reference_text) if reference_text else sanitized.get("reference_output_chars")
+    if sanitized.get("output_chars") != output_chars:
+        sanitized["output_chars"] = output_chars
+        changed = True
+    if sanitized.get("reference_output_chars") != reference_output_chars:
+        sanitized["reference_output_chars"] = reference_output_chars
+        changed = True
+
+    latency = float(sanitized.get("latency_seconds") or 0.0)
+    reference_latency = float(sanitized.get("reference_latency_seconds") or 0.0)
+    chars_per_second = round(output_chars / latency, 4) if latency > 0 else None
+    reference_chars_per_second = round(len(reference_text) / reference_latency, 4) if reference_text and reference_latency > 0 else None
+    if sanitized.get("chars_per_second") != chars_per_second:
+        sanitized["chars_per_second"] = chars_per_second
+        changed = True
+    if reference_text and sanitized.get("reference_chars_per_second") != reference_chars_per_second:
+        sanitized["reference_chars_per_second"] = reference_chars_per_second
+        changed = True
+
+    return sanitized, changed
+
+
+def refresh_summary_metrics(summary: dict[str, Any], records: list[dict[str, Any]]) -> dict[str, Any]:
+    refreshed = dict(summary)
+    success_records = [record for record in records if not record.get("error")]
+    failed_records = [record for record in records if record.get("error")]
+    reference_records = [record for record in records if record.get("reference_translation_text")]
+    reference_failed = [record for record in records if record.get("reference_error")]
+
+    total_prompt_tokens = sum(int(record.get("prompt_tokens") or 0) for record in success_records)
+    total_completion_tokens = sum(int(record.get("completion_tokens") or 0) for record in success_records)
+    total_output_chars = sum(int(record.get("output_chars") or 0) for record in success_records)
+    total_latency = sum(float(record.get("latency_seconds") or 0.0) for record in success_records)
+    avg_latency = total_latency / len(success_records) if success_records else 0.0
+    avg_chars_per_second = total_output_chars / total_latency if total_latency > 0 else 0.0
+    avg_tokens_per_second = total_completion_tokens / total_latency if total_latency > 0 else 0.0
+
+    refreshed.update(
+        {
+            "segments_total": len(records),
+            "segments_succeeded": len(success_records),
+            "segments_failed": len(failed_records),
+            "reference_segments_available": len(reference_records),
+            "reference_segments_failed": len(reference_failed),
+            "average_latency_seconds": round(avg_latency, 4),
+            "total_prompt_tokens": total_prompt_tokens,
+            "total_completion_tokens": total_completion_tokens,
+            "total_output_chars": total_output_chars,
+            "average_chars_per_second": round(avg_chars_per_second, 4),
+            "average_completion_tokens_per_second": round(avg_tokens_per_second, 4),
+        }
+    )
+    return refreshed
+
+
 def get_default_dataset_id() -> str | None:
     try:
         return str(load_dataset(DEFAULT_DATASET).get("dataset_id") or "").strip() or None
@@ -686,9 +804,14 @@ def load_run_bundle(run_dir: Path) -> dict[str, Any] | None:
 
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     translations = json.loads(translations_path.read_text(encoding="utf-8"))
-    segments = translations.get("segments", [])
-    if not isinstance(segments, list):
+    raw_segments = translations.get("segments", [])
+    if not isinstance(raw_segments, list):
         return None
+    segments = []
+    for record in raw_segments:
+        if isinstance(record, dict):
+            sanitized_record, _ = sanitize_run_record(record)
+            segments.append(sanitized_record)
 
     started_at_raw = str(summary.get("started_at") or "")
     try:
@@ -1163,6 +1286,89 @@ def handle_report(args: argparse.Namespace) -> int:
 
     print(f"Combined report: {output_path}")
     print(f"Models included: {', '.join(str(bundle['summary'].get('model') or '') for bundle in bundles)}")
+    return 0
+
+
+def handle_sanitize(args: argparse.Namespace) -> int:
+    if args.run_dirs:
+        candidate_dirs: list[Path] = []
+        for run_dir in args.run_dirs:
+            if run_dir.exists():
+                candidate_dirs.append(run_dir)
+                continue
+            nested = args.runs_dir / run_dir
+            if nested.exists():
+                candidate_dirs.append(nested)
+                continue
+            print(f"Warning: run directory not found: {run_dir}", file=sys.stderr)
+    else:
+        if not args.runs_dir.exists():
+            print(f"Runs directory does not exist: {args.runs_dir}", file=sys.stderr)
+            return 1
+        candidate_dirs = sorted(path for path in args.runs_dir.iterdir() if path.is_dir())
+
+    if not candidate_dirs:
+        print("No run directories selected for sanitization.", file=sys.stderr)
+        return 1
+
+    updated_runs: list[Path] = []
+    skipped_runs: list[Path] = []
+
+    for run_dir in candidate_dirs:
+        summary_path = run_dir / "summary.json"
+        translations_path = run_dir / "translations.json"
+        results_path = run_dir / "results.jsonl"
+        excel_path = run_dir / "benchmark.xlsx"
+        if not summary_path.exists() or not translations_path.exists() or not results_path.exists():
+            skipped_runs.append(run_dir)
+            continue
+
+        try:
+            original_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            translations_payload = json.loads(translations_path.read_text(encoding="utf-8"))
+            original_records = load_jsonl(results_path)
+        except Exception as error:  # noqa: BLE001
+            print(f"Warning: failed to load {run_dir}: {error}", file=sys.stderr)
+            skipped_runs.append(run_dir)
+            continue
+
+        sanitized_records: list[dict[str, Any]] = []
+        changed = False
+        for record in original_records:
+            sanitized_record, record_changed = sanitize_run_record(record)
+            sanitized_records.append(sanitized_record)
+            changed = changed or record_changed
+
+        refreshed_summary = refresh_summary_metrics(original_summary, sanitized_records)
+        summary_changed = refreshed_summary != original_summary
+        if not changed and not summary_changed:
+            continue
+
+        updated_runs.append(run_dir)
+        if args.dry_run:
+            continue
+
+        dataset_meta = {
+            "dataset_id": translations_payload.get("dataset_id") or refreshed_summary.get("dataset_id"),
+            "version": translations_payload.get("dataset_version") or refreshed_summary.get("dataset_version"),
+            "name": translations_payload.get("dataset_name") or refreshed_summary.get("dataset_name"),
+        }
+        write_jsonl(results_path, sanitized_records)
+        write_summary_json(summary_path, refreshed_summary)
+        write_translations_json(translations_path, dataset_meta, refreshed_summary, sanitized_records)
+        write_excel(excel_path, refreshed_summary, sanitized_records)
+
+    if args.dry_run:
+        print(f"Runs that would be updated: {len(updated_runs)}")
+    else:
+        print(f"Runs updated: {len(updated_runs)}")
+    if updated_runs:
+        for run_dir in updated_runs:
+            print(f"  {run_dir}")
+        if not args.dry_run:
+            print("Tip: rerun `uv run lmstudio-benchmark report --target-language <LANG>` to refresh combined reports.")
+    if skipped_runs:
+        print(f"Runs skipped: {len(skipped_runs)}", file=sys.stderr)
     return 0
 
 

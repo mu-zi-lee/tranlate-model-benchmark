@@ -86,3 +86,39 @@ uv run lmstudio-benchmark report \
   --model liquid/lfm2.5-1.2b \
   --model mistralai/ministral-3-3b
 ```
+
+## Sanitize Existing Results
+
+如果 reasoning 模型在译文里输出了 `<think>...</think>`，可以直接清理已有结果并回写：
+
+```bash
+uv run lmstudio-benchmark sanitize
+```
+
+只清理某一个已有 run：
+
+```bash
+uv run lmstudio-benchmark sanitize \
+  --run-dir runs/20260308_010832_deepseek-deepseek-r1-0528-qwen3-8b_linux_do_rules_v2601141640
+```
+
+先看哪些 run 会被修改：
+
+```bash
+uv run lmstudio-benchmark sanitize --dry-run
+```
+
+这个命令会更新每个 run 下的：
+
+- `results.jsonl`
+- `translations.json`
+- `summary.json`
+- `benchmark.xlsx`
+
+清理完后，再跑一次：
+
+```bash
+uv run lmstudio-benchmark report --target-language English
+```
+
+这样汇总 Excel 也会变成干净版本。
