@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx
 from openpyxl import Workbook
-from openpyxl.styles import Alignment, Font
+from openpyxl.styles import Alignment, Font, PatternFill
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_DATASET = ROOT_DIR / "datasets" / "linux_do_rules_v2601141640.json"
@@ -923,6 +923,8 @@ def write_combined_report_excel(
 ) -> None:
     ordered_rows, model_records = build_comparison_rows(bundles)
     workbook = Workbook()
+    ordered_models = [str(bundle["summary"].get("model") or "") for bundle in bundles]
+    editable_fill = PatternFill(fill_type="solid", fgColor="FFF2CC")
 
     comparison_sheet = workbook.active
     comparison_sheet.title = "comparison"
@@ -934,7 +936,6 @@ def write_combined_report_excel(
         "source_text",
         "reference_translation",
     ]
-    ordered_models = [str(bundle["summary"].get("model") or "") for bundle in bundles]
     for model in ordered_models:
         comparison_headers.extend(
             [
@@ -977,6 +978,188 @@ def write_combined_report_excel(
             row[column_index].alignment = Alignment(wrap_text=True, vertical="top")
             row[column_index + 4].alignment = Alignment(wrap_text=True, vertical="top")
 
+    long_results_sheet = workbook.create_sheet("long_results")
+    long_results_headers = [
+        "dataset_id",
+        "target_language",
+        "segment_id",
+        "title",
+        "category",
+        "candidate_model",
+        "source_text",
+        "reference_translation",
+        "candidate_translation",
+        "candidate_error",
+        "latency_seconds",
+        "completion_tokens_per_second",
+        "chars_per_second",
+        "prompt_tokens",
+        "completion_tokens",
+        "finish_reason",
+        "run_dir",
+    ]
+    long_results_sheet.append(long_results_headers)
+    for cell in long_results_sheet[1]:
+        cell.font = Font(bold=True)
+
+    long_result_rows: list[dict[str, Any]] = []
+    for bundle in bundles:
+        model = str(bundle["summary"].get("model") or "")
+        run_dir = str(bundle["run_dir"])
+        for row_data in ordered_rows:
+            record = model_records.get(model, {}).get(row_data["segment_id"], {})
+            row_payload = {
+                "dataset_id": dataset_id,
+                "target_language": target_language or "",
+                "segment_id": row_data["segment_id"],
+                "title": row_data["title"],
+                "category": row_data["category"],
+                "candidate_model": model,
+                "source_text": row_data["source_text"],
+                "reference_translation": row_data["reference_translation_text"],
+                "candidate_translation": record.get("translation_text"),
+                "candidate_error": record.get("error"),
+                "latency_seconds": record.get("latency_seconds"),
+                "completion_tokens_per_second": record.get("tokens_per_second"),
+                "chars_per_second": record.get("chars_per_second"),
+                "prompt_tokens": record.get("prompt_tokens"),
+                "completion_tokens": record.get("completion_tokens"),
+                "finish_reason": record.get("finish_reason"),
+                "run_dir": run_dir,
+            }
+            long_result_rows.append(row_payload)
+            long_results_sheet.append(list(row_payload.values()))
+
+    for row in long_results_sheet.iter_rows(min_row=2):
+        row[6].alignment = Alignment(wrap_text=True, vertical="top")
+        row[7].alignment = Alignment(wrap_text=True, vertical="top")
+        row[8].alignment = Alignment(wrap_text=True, vertical="top")
+        row[9].alignment = Alignment(wrap_text=True, vertical="top")
+
+    judge_results_sheet = workbook.create_sheet("judge_results")
+    judge_results_headers = [
+        "dataset_id",
+        "target_language",
+        "segment_id",
+        "title",
+        "category",
+        "candidate_model",
+        "source_text",
+        "reference_translation",
+        "candidate_translation",
+        "candidate_error",
+        "latency_seconds",
+        "completion_tokens_per_second",
+        "chars_per_second",
+        "run_dir",
+        "judge_model",
+        "judge_status",
+        "faithfulness_score",
+        "completeness_score",
+        "fluency_score",
+        "terminology_score",
+        "format_preservation_score",
+        "hallucination_penalty",
+        "overall_score",
+        "confidence",
+        "needs_review",
+        "judge_notes",
+    ]
+    judge_results_sheet.append(judge_results_headers)
+    for cell in judge_results_sheet[1]:
+        cell.font = Font(bold=True)
+
+    for row_payload in long_result_rows:
+        judge_results_sheet.append(
+            [
+                row_payload["dataset_id"],
+                row_payload["target_language"],
+                row_payload["segment_id"],
+                row_payload["title"],
+                row_payload["category"],
+                row_payload["candidate_model"],
+                row_payload["source_text"],
+                row_payload["reference_translation"],
+                row_payload["candidate_translation"],
+                row_payload["candidate_error"],
+                row_payload["latency_seconds"],
+                row_payload["completion_tokens_per_second"],
+                row_payload["chars_per_second"],
+                row_payload["run_dir"],
+                "",
+                "pending",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+            ]
+        )
+
+    for row in judge_results_sheet.iter_rows(min_row=2):
+        row[6].alignment = Alignment(wrap_text=True, vertical="top")
+        row[7].alignment = Alignment(wrap_text=True, vertical="top")
+        row[8].alignment = Alignment(wrap_text=True, vertical="top")
+        row[9].alignment = Alignment(wrap_text=True, vertical="top")
+        row[25].alignment = Alignment(wrap_text=True, vertical="top")
+        for cell in row[14:26]:
+            cell.fill = editable_fill
+
+    judge_summary_sheet = workbook.create_sheet("judge_summary")
+    judge_summary_headers = [
+        "candidate_model",
+        "judged_rows",
+        "avg_overall_score",
+        "avg_faithfulness",
+        "avg_completeness",
+        "avg_fluency",
+        "avg_terminology",
+        "avg_format_preservation",
+        "avg_hallucination_penalty",
+        "avg_confidence",
+        "segments_succeeded",
+        "avg_latency_seconds",
+        "avg_completion_tokens_per_second",
+        "avg_chars_per_second",
+        "quality_rank",
+        "speed_rank",
+        "summary_notes",
+    ]
+    judge_summary_sheet.append(judge_summary_headers)
+    for cell in judge_summary_sheet[1]:
+        cell.font = Font(bold=True)
+
+    model_summary_by_id = {str(bundle["summary"].get("model") or ""): bundle["summary"] for bundle in bundles}
+    judge_summary_last_row = len(ordered_models) + 1
+    for row_index, model in enumerate(ordered_models, start=2):
+        summary = model_summary_by_id.get(model, {})
+        judge_summary_sheet.append(
+            [
+                model,
+                f'=COUNTIFS(judge_results!$F:$F,$A{row_index},judge_results!$W:$W,">="&0)',
+                f'=IFERROR(AVERAGEIFS(judge_results!$W:$W,judge_results!$F:$F,$A{row_index},judge_results!$W:$W,">="&0),"")',
+                f'=IFERROR(AVERAGEIFS(judge_results!$Q:$Q,judge_results!$F:$F,$A{row_index},judge_results!$Q:$Q,">="&0),"")',
+                f'=IFERROR(AVERAGEIFS(judge_results!$R:$R,judge_results!$F:$F,$A{row_index},judge_results!$R:$R,">="&0),"")',
+                f'=IFERROR(AVERAGEIFS(judge_results!$S:$S,judge_results!$F:$F,$A{row_index},judge_results!$S:$S,">="&0),"")',
+                f'=IFERROR(AVERAGEIFS(judge_results!$T:$T,judge_results!$F:$F,$A{row_index},judge_results!$T:$T,">="&0),"")',
+                f'=IFERROR(AVERAGEIFS(judge_results!$U:$U,judge_results!$F:$F,$A{row_index},judge_results!$U:$U,">="&0),"")',
+                f'=IFERROR(AVERAGEIFS(judge_results!$V:$V,judge_results!$F:$F,$A{row_index},judge_results!$V:$V,">="&0),"")',
+                f'=IFERROR(AVERAGEIFS(judge_results!$X:$X,judge_results!$F:$F,$A{row_index},judge_results!$X:$X,">="&0),"")',
+                summary.get("segments_succeeded"),
+                summary.get("average_latency_seconds"),
+                summary.get("average_completion_tokens_per_second"),
+                summary.get("average_chars_per_second"),
+                f'=IF($C{row_index}="","",RANK.EQ($C{row_index},$C$2:$C${judge_summary_last_row},0))',
+                f'=IF($M{row_index}="","",RANK.EQ($M{row_index},$M$2:$M${judge_summary_last_row},0))',
+                "",
+            ]
+        )
+
     model_summary_sheet = workbook.create_sheet("model_summary")
     model_summary_headers = [
         "model",
@@ -1014,79 +1197,40 @@ def write_combined_report_excel(
                 summary.get("total_completion_tokens"),
                 summary.get("total_output_chars"),
                 summary.get("wall_time_seconds"),
-            ]
-        )
-
-    long_results_sheet = workbook.create_sheet("long_results")
-    long_results_headers = [
-        "segment_id",
-        "title",
-        "category",
-        "model",
-        "source_text",
-        "reference_translation",
-        "translation_text",
-        "latency_seconds",
-        "completion_tokens_per_second",
-        "chars_per_second",
-        "prompt_tokens",
-        "completion_tokens",
-        "finish_reason",
-        "error",
-        "run_dir",
-    ]
-    long_results_sheet.append(long_results_headers)
-    for cell in long_results_sheet[1]:
-        cell.font = Font(bold=True)
-
-    for bundle in bundles:
-        model = str(bundle["summary"].get("model") or "")
-        run_dir = str(bundle["run_dir"])
-        for row_data in ordered_rows:
-            record = model_records.get(model, {}).get(row_data["segment_id"], {})
-            long_results_sheet.append(
-                [
-                    row_data["segment_id"],
-                    row_data["title"],
-                    row_data["category"],
-                    model,
-                    row_data["source_text"],
-                    row_data["reference_translation_text"],
-                    record.get("translation_text"),
-                    record.get("latency_seconds"),
-                    record.get("tokens_per_second"),
-                    record.get("chars_per_second"),
-                    record.get("prompt_tokens"),
-                    record.get("completion_tokens"),
-                    record.get("finish_reason"),
-                    record.get("error"),
-                    run_dir,
                 ]
             )
 
-    for row in long_results_sheet.iter_rows(min_row=2):
-        row[4].alignment = Alignment(wrap_text=True, vertical="top")
-        row[5].alignment = Alignment(wrap_text=True, vertical="top")
-        row[6].alignment = Alignment(wrap_text=True, vertical="top")
-        row[13].alignment = Alignment(wrap_text=True, vertical="top")
-
     meta_sheet = workbook.create_sheet("report_meta")
-    meta_sheet["A1"] = "dataset_id"
-    meta_sheet["B1"] = dataset_id
-    meta_sheet["A2"] = "target_language"
-    meta_sheet["B2"] = target_language or ""
-    meta_sheet["A3"] = "models"
-    meta_sheet["B3"] = ", ".join(ordered_models)
-    meta_sheet["A4"] = "generated_at"
-    meta_sheet["B4"] = datetime.now().astimezone().isoformat()
-    meta_sheet["A1"].font = meta_sheet["A2"].font = meta_sheet["A3"].font = meta_sheet["A4"].font = Font(bold=True)
+    meta_sheet["A1"] = "field"
+    meta_sheet["B1"] = "value"
+    meta_sheet["A1"].font = meta_sheet["B1"].font = Font(bold=True)
+    meta_rows = [
+        ("dataset_id", dataset_id),
+        ("target_language", target_language or ""),
+        ("models", ", ".join(ordered_models)),
+        ("generated_at", datetime.now().astimezone().isoformat()),
+        ("judge_workflow", "Use long_results as read-only input. Fill scores only in judge_results columns O:Z."),
+        ("judge_scale", "Use 0-10 for faithfulness, completeness, fluency, terminology, format preservation, overall score, and confidence."),
+        ("hallucination_penalty", "Use 0-10 where higher means worse hallucination or unsupported additions."),
+        ("judge_status", "Recommended values: pending, scored, failed, needs_review."),
+        ("needs_review", "Set YES when translation has serious issues or the judge has low confidence."),
+        ("multi_judge_hint", "If you want multiple judge models, duplicate judge_results before sending it to another judge model, then merge later."),
+        ("do_not_modify", "Do not rewrite comparison, long_results, or model_summary when scoring."),
+    ]
+    for row_index, (field_name, value) in enumerate(meta_rows, start=2):
+        meta_sheet.cell(row=row_index, column=1, value=field_name).font = Font(bold=True)
+        meta_sheet.cell(row=row_index, column=2, value=value)
 
     comparison_sheet.freeze_panes = "A2"
-    model_summary_sheet.freeze_panes = "A2"
     long_results_sheet.freeze_panes = "A2"
+    judge_results_sheet.freeze_panes = "A2"
+    judge_summary_sheet.freeze_panes = "A2"
+    model_summary_sheet.freeze_panes = "A2"
     autosize_worksheet(comparison_sheet, {"B": 24, "D": 52, "E": 52})
+    autosize_worksheet(long_results_sheet, {"D": 24, "G": 52, "H": 52, "I": 52, "J": 28, "Q": 72})
+    autosize_worksheet(judge_results_sheet, {"D": 24, "G": 52, "H": 52, "I": 52, "J": 28, "N": 72, "Z": 40})
+    autosize_worksheet(judge_summary_sheet, {"A": 28, "Q": 32})
     autosize_worksheet(model_summary_sheet, {"A": 28, "B": 24, "C": 18, "D": 72, "E": 28})
-    autosize_worksheet(long_results_sheet, {"B": 24, "E": 52, "F": 52, "G": 52, "N": 32, "O": 72})
     autosize_worksheet(meta_sheet, {"A": 18, "B": 72})
     workbook.save(path)
 

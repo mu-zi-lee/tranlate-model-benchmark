@@ -74,9 +74,12 @@ uv run lmstudio-benchmark report --target-language English
 
 汇总 Excel 包含：
 
-- `comparison`：每段原文 + 每个模型的译文、耗时、速率、错误
-- `model_summary`：每个模型的整次运行总览
-- `long_results`：按“模型 x 分段”展开的明细表
+- `comparison`：给人看的横向对比总表
+- `long_results`：给评分模型读取的长表输入
+- `judge_results`：在线评分模型只需要填写这个表里的评分列
+- `judge_summary`：按模型自动汇总评分结果
+- `model_summary`：每个模型的原始速度和运行指标
+- `report_meta`：评分规则、填写约束、工作簿说明
 
 如果你只想汇总部分模型：
 
