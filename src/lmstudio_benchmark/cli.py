@@ -74,6 +74,44 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_parser.set_defaults(handler=handle_run)
 
+    report_parser = subparsers.add_parser(
+        "report",
+        help="Combine previously completed runs into one comparison Excel workbook.",
+    )
+    report_parser.add_argument(
+        "--runs-dir",
+        type=Path,
+        default=ROOT_DIR / "runs",
+        help="Directory containing prior run folders.",
+    )
+    report_parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=ROOT_DIR / "reports",
+        help="Directory for combined report workbooks.",
+    )
+    report_parser.add_argument(
+        "--dataset-id",
+        help="Dataset id to aggregate. Defaults to the id of the default dataset file.",
+    )
+    report_parser.add_argument(
+        "--target-language",
+        default="English",
+        help="Only include runs for this target language.",
+    )
+    report_parser.add_argument(
+        "--model",
+        action="append",
+        dest="models",
+        help="Only include these model ids. Can be passed multiple times.",
+    )
+    report_parser.add_argument(
+        "--output",
+        type=Path,
+        help="Optional explicit output .xlsx path.",
+    )
+    report_parser.set_defaults(handler=handle_report)
+
     return parser
 
 
@@ -633,6 +671,303 @@ def write_excel(path: Path, summary: dict[str, Any], records: list[dict[str, Any
     workbook.save(path)
 
 
+def get_default_dataset_id() -> str | None:
+    try:
+        return str(load_dataset(DEFAULT_DATASET).get("dataset_id") or "").strip() or None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def load_run_bundle(run_dir: Path) -> dict[str, Any] | None:
+    summary_path = run_dir / "summary.json"
+    translations_path = run_dir / "translations.json"
+    if not summary_path.exists() or not translations_path.exists():
+        return None
+
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    translations = json.loads(translations_path.read_text(encoding="utf-8"))
+    segments = translations.get("segments", [])
+    if not isinstance(segments, list):
+        return None
+
+    started_at_raw = str(summary.get("started_at") or "")
+    try:
+        started_at = datetime.fromisoformat(started_at_raw) if started_at_raw else datetime.min
+    except ValueError:
+        started_at = datetime.min
+
+    return {
+        "run_dir": run_dir,
+        "summary": summary,
+        "segments": segments,
+        "started_at": started_at,
+    }
+
+
+def select_latest_runs(
+    runs_dir: Path,
+    dataset_id: str,
+    target_language: str | None,
+    requested_models: list[str] | None,
+) -> list[dict[str, Any]]:
+    latest_by_model: dict[str, dict[str, Any]] = {}
+    requested = {model.strip() for model in requested_models or [] if model and model.strip()}
+
+    if not runs_dir.exists():
+        raise FileNotFoundError(f"Runs directory does not exist: {runs_dir}")
+
+    for child in sorted(runs_dir.iterdir()):
+        if not child.is_dir():
+            continue
+        bundle = load_run_bundle(child)
+        if not bundle:
+            continue
+
+        summary = bundle["summary"]
+        model = str(summary.get("model") or "").strip()
+        if not model:
+            continue
+        if str(summary.get("dataset_id") or "").strip() != dataset_id:
+            continue
+        if target_language and str(summary.get("target_language") or "").strip() != target_language:
+            continue
+        if requested and model not in requested:
+            continue
+
+        current = latest_by_model.get(model)
+        current_score = (
+            int(current["summary"].get("segments_succeeded") or 0) > 0 if current else False,
+            current["started_at"] if current else datetime.min,
+        )
+        candidate_score = (
+            int(summary.get("segments_succeeded") or 0) > 0,
+            bundle["started_at"],
+        )
+        if current is None or candidate_score > current_score:
+            latest_by_model[model] = bundle
+
+    bundles = sorted(latest_by_model.values(), key=lambda item: str(item["summary"].get("model") or ""))
+    if requested:
+        missing = sorted(requested - {str(bundle["summary"].get("model") or "") for bundle in bundles})
+        if missing:
+            print(f"Warning: no matching runs found for models: {', '.join(missing)}", file=sys.stderr)
+    return bundles
+
+
+def build_comparison_rows(bundles: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, dict[str, dict[str, Any]]]]:
+    segment_catalog: dict[str, dict[str, Any]] = {}
+    model_records: dict[str, dict[str, dict[str, Any]]] = {}
+
+    for bundle in bundles:
+        model = str(bundle["summary"].get("model") or "")
+        records_for_model: dict[str, dict[str, Any]] = {}
+        for record in bundle["segments"]:
+            segment_id = str(record.get("id") or record.get("segment_id") or "").strip()
+            if not segment_id:
+                continue
+
+            records_for_model[segment_id] = record
+            catalog_entry = segment_catalog.setdefault(
+                segment_id,
+                {
+                    "segment_id": segment_id,
+                    "title": str(record.get("title") or "").strip(),
+                    "category": str(record.get("category") or "").strip(),
+                    "source_text": str(record.get("source_text") or "").strip(),
+                    "reference_translation_text": str(record.get("reference_translation_text") or "").strip(),
+                },
+            )
+            if not catalog_entry["title"]:
+                catalog_entry["title"] = str(record.get("title") or "").strip()
+            if not catalog_entry["category"]:
+                catalog_entry["category"] = str(record.get("category") or "").strip()
+            if not catalog_entry["source_text"]:
+                catalog_entry["source_text"] = str(record.get("source_text") or "").strip()
+            if not catalog_entry["reference_translation_text"]:
+                catalog_entry["reference_translation_text"] = str(record.get("reference_translation_text") or "").strip()
+
+        model_records[model] = records_for_model
+
+    ordered_rows = [segment_catalog[segment_id] for segment_id in sorted(segment_catalog)]
+    return ordered_rows, model_records
+
+
+def write_combined_report_excel(
+    path: Path,
+    bundles: list[dict[str, Any]],
+    dataset_id: str,
+    target_language: str | None,
+) -> None:
+    ordered_rows, model_records = build_comparison_rows(bundles)
+    workbook = Workbook()
+
+    comparison_sheet = workbook.active
+    comparison_sheet.title = "comparison"
+
+    comparison_headers = [
+        "segment_id",
+        "title",
+        "category",
+        "source_text",
+        "reference_translation",
+    ]
+    ordered_models = [str(bundle["summary"].get("model") or "") for bundle in bundles]
+    for model in ordered_models:
+        comparison_headers.extend(
+            [
+                f"{model} | translation",
+                f"{model} | latency_seconds",
+                f"{model} | completion_tokens_per_second",
+                f"{model} | chars_per_second",
+                f"{model} | error",
+            ]
+        )
+    comparison_sheet.append(comparison_headers)
+    for cell in comparison_sheet[1]:
+        cell.font = Font(bold=True)
+
+    for row_data in ordered_rows:
+        row = [
+            row_data["segment_id"],
+            row_data["title"],
+            row_data["category"],
+            row_data["source_text"],
+            row_data["reference_translation_text"],
+        ]
+        for model in ordered_models:
+            record = model_records.get(model, {}).get(row_data["segment_id"], {})
+            row.extend(
+                [
+                    record.get("translation_text"),
+                    record.get("latency_seconds"),
+                    record.get("tokens_per_second"),
+                    record.get("chars_per_second"),
+                    record.get("error"),
+                ]
+            )
+        comparison_sheet.append(row)
+
+    for row in comparison_sheet.iter_rows(min_row=2):
+        row[3].alignment = Alignment(wrap_text=True, vertical="top")
+        row[4].alignment = Alignment(wrap_text=True, vertical="top")
+        for column_index in range(5, len(comparison_headers), 5):
+            row[column_index].alignment = Alignment(wrap_text=True, vertical="top")
+            row[column_index + 4].alignment = Alignment(wrap_text=True, vertical="top")
+
+    model_summary_sheet = workbook.create_sheet("model_summary")
+    model_summary_headers = [
+        "model",
+        "dataset_id",
+        "target_language",
+        "run_dir",
+        "started_at",
+        "segments_succeeded",
+        "segments_failed",
+        "average_latency_seconds",
+        "average_completion_tokens_per_second",
+        "average_chars_per_second",
+        "total_completion_tokens",
+        "total_output_chars",
+        "wall_time_seconds",
+    ]
+    model_summary_sheet.append(model_summary_headers)
+    for cell in model_summary_sheet[1]:
+        cell.font = Font(bold=True)
+
+    for bundle in bundles:
+        summary = bundle["summary"]
+        model_summary_sheet.append(
+            [
+                summary.get("model"),
+                summary.get("dataset_id"),
+                summary.get("target_language"),
+                str(bundle["run_dir"]),
+                summary.get("started_at"),
+                summary.get("segments_succeeded"),
+                summary.get("segments_failed"),
+                summary.get("average_latency_seconds"),
+                summary.get("average_completion_tokens_per_second"),
+                summary.get("average_chars_per_second"),
+                summary.get("total_completion_tokens"),
+                summary.get("total_output_chars"),
+                summary.get("wall_time_seconds"),
+            ]
+        )
+
+    long_results_sheet = workbook.create_sheet("long_results")
+    long_results_headers = [
+        "segment_id",
+        "title",
+        "category",
+        "model",
+        "source_text",
+        "reference_translation",
+        "translation_text",
+        "latency_seconds",
+        "completion_tokens_per_second",
+        "chars_per_second",
+        "prompt_tokens",
+        "completion_tokens",
+        "finish_reason",
+        "error",
+        "run_dir",
+    ]
+    long_results_sheet.append(long_results_headers)
+    for cell in long_results_sheet[1]:
+        cell.font = Font(bold=True)
+
+    for bundle in bundles:
+        model = str(bundle["summary"].get("model") or "")
+        run_dir = str(bundle["run_dir"])
+        for row_data in ordered_rows:
+            record = model_records.get(model, {}).get(row_data["segment_id"], {})
+            long_results_sheet.append(
+                [
+                    row_data["segment_id"],
+                    row_data["title"],
+                    row_data["category"],
+                    model,
+                    row_data["source_text"],
+                    row_data["reference_translation_text"],
+                    record.get("translation_text"),
+                    record.get("latency_seconds"),
+                    record.get("tokens_per_second"),
+                    record.get("chars_per_second"),
+                    record.get("prompt_tokens"),
+                    record.get("completion_tokens"),
+                    record.get("finish_reason"),
+                    record.get("error"),
+                    run_dir,
+                ]
+            )
+
+    for row in long_results_sheet.iter_rows(min_row=2):
+        row[4].alignment = Alignment(wrap_text=True, vertical="top")
+        row[5].alignment = Alignment(wrap_text=True, vertical="top")
+        row[6].alignment = Alignment(wrap_text=True, vertical="top")
+        row[13].alignment = Alignment(wrap_text=True, vertical="top")
+
+    meta_sheet = workbook.create_sheet("report_meta")
+    meta_sheet["A1"] = "dataset_id"
+    meta_sheet["B1"] = dataset_id
+    meta_sheet["A2"] = "target_language"
+    meta_sheet["B2"] = target_language or ""
+    meta_sheet["A3"] = "models"
+    meta_sheet["B3"] = ", ".join(ordered_models)
+    meta_sheet["A4"] = "generated_at"
+    meta_sheet["B4"] = datetime.now().astimezone().isoformat()
+    meta_sheet["A1"].font = meta_sheet["A2"].font = meta_sheet["A3"].font = meta_sheet["A4"].font = Font(bold=True)
+
+    comparison_sheet.freeze_panes = "A2"
+    model_summary_sheet.freeze_panes = "A2"
+    long_results_sheet.freeze_panes = "A2"
+    autosize_worksheet(comparison_sheet, {"B": 24, "D": 52, "E": 52})
+    autosize_worksheet(model_summary_sheet, {"A": 28, "B": 24, "C": 18, "D": 72, "E": 28})
+    autosize_worksheet(long_results_sheet, {"B": 24, "E": 52, "F": 52, "G": 52, "N": 32, "O": 72})
+    autosize_worksheet(meta_sheet, {"A": 18, "B": 72})
+    workbook.save(path)
+
+
 def format_http_error(error: Exception) -> str:
     if isinstance(error, httpx.HTTPStatusError):
         text = error.response.text.strip()
@@ -789,6 +1124,45 @@ def handle_run(args: argparse.Namespace) -> int:
     print(f"Summary JSON: {summary_path}")
     print(f"Translations JSON: {translations_path}")
     print(f"Excel: {excel_path}")
+    return 0
+
+
+def handle_report(args: argparse.Namespace) -> int:
+    dataset_id = (args.dataset_id or get_default_dataset_id() or "").strip()
+    if not dataset_id:
+        print("Could not determine dataset id. Pass --dataset-id explicitly.", file=sys.stderr)
+        return 1
+
+    bundles = select_latest_runs(
+        runs_dir=args.runs_dir,
+        dataset_id=dataset_id,
+        target_language=args.target_language,
+        requested_models=args.models,
+    )
+    if not bundles:
+        print(
+            f"No matching runs found for dataset `{dataset_id}` and target language `{args.target_language}`.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if args.output:
+        output_path = args.output
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        timestamp = datetime.now().astimezone().strftime("%Y%m%d_%H%M%S")
+        output_path = args.output_dir / f"{timestamp}_{safe_slug(dataset_id)}_{safe_slug(args.target_language)}_comparison.xlsx"
+
+    write_combined_report_excel(
+        path=output_path,
+        bundles=bundles,
+        dataset_id=dataset_id,
+        target_language=args.target_language,
+    )
+
+    print(f"Combined report: {output_path}")
+    print(f"Models included: {', '.join(str(bundle['summary'].get('model') or '') for bundle in bundles)}")
     return 0
 
 

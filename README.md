@@ -15,6 +15,7 @@
 uv sync
 uv run lmstudio-benchmark models
 uv run lmstudio-benchmark run --target-language English
+uv run lmstudio-benchmark report --target-language English
 ```
 
 默认连接地址是 `http://127.0.0.1:1234`，默认数据集是 `datasets/linux_do_rules_v2601141640.json`。
@@ -42,3 +43,46 @@ uv run lmstudio-benchmark run \
 ```
 
 如果数据集某个分段本身已经带了 `reference_translation` 字段，脚本会优先把它写进 Excel。
+
+## Recommended Workflow
+
+推荐流程是一次只跑一个模型，等你觉得模型都选完了，再统一汇总。
+
+1. 跑第一个模型：
+
+```bash
+uv run lmstudio-benchmark run \
+  --model liquid/lfm2.5-1.2b \
+  --target-language English
+```
+
+2. 跑第二个模型：
+
+```bash
+uv run lmstudio-benchmark run \
+  --model mistralai/ministral-3-3b \
+  --target-language English
+```
+
+3. 跑完以后，自动把每个模型“最新一次运行”汇总成一张横向对比 Excel：
+
+```bash
+uv run lmstudio-benchmark report --target-language English
+```
+
+`report` 会从 `runs/` 目录读取历史结果，并输出一个新的比较文件到 `reports/` 目录。
+
+汇总 Excel 包含：
+
+- `comparison`：每段原文 + 每个模型的译文、耗时、速率、错误
+- `model_summary`：每个模型的整次运行总览
+- `long_results`：按“模型 x 分段”展开的明细表
+
+如果你只想汇总部分模型：
+
+```bash
+uv run lmstudio-benchmark report \
+  --target-language English \
+  --model liquid/lfm2.5-1.2b \
+  --model mistralai/ministral-3-3b
+```
