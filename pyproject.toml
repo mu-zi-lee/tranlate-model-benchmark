@@ -1,0 +1,20 @@
+[project]
+name = "lmstudio-benchmark"
+version = "0.1.0"
+description = "Benchmark and translation runner for LM Studio models."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "httpx>=0.27,<1.0",
+  "openpyxl>=3.1,<4.0",
+]
+
+[project.scripts]
+lmstudio-benchmark = "lmstudio_benchmark.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lmstudio_benchmark"]

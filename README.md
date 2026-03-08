@@ -1,0 +1,44 @@
+# LM Studio Benchmark
+
+使用 `uv` 在隔离环境里连接本地 LM Studio API，选择模型、批量翻译数据集、记录耗时，并导出 Excel。
+
+请求发给模型时只包含两部分：
+
+- 系统提示词
+- 当前分段真正需要翻译的文本内容
+
+像 `segment_id`、`category`、Excel 用的统计字段都只保留在本地结果里，不会传给模型。
+
+## Quick Start
+
+```bash
+uv sync
+uv run lmstudio-benchmark models
+uv run lmstudio-benchmark run --target-language English
+```
+
+默认连接地址是 `http://127.0.0.1:1234`，默认数据集是 `datasets/linux_do_rules_v2601141640.json`。
+
+运行结果会输出到 `runs/<timestamp>_<model>_<dataset>/`，其中包括：
+
+- `benchmark.xlsx`
+- `results.jsonl`
+- `summary.json`
+- `translations.json`
+
+`benchmark.xlsx` 现在包含：
+
+- `review` 工作表：原文、参考译文、模型输出、人工评分、人工备注
+- `summary` 工作表：整次跑分汇总
+- `results` 工作表：详细耗时、token、吞吐量指标
+
+如果你想把更强模型的译文一起放进同一个 Excel，当作参考译文：
+
+```bash
+uv run lmstudio-benchmark run \
+  --model liquid/lfm2.5-1.2b \
+  --reference-model mistralai/ministral-3-3b \
+  --target-language English
+```
+
+如果数据集某个分段本身已经带了 `reference_translation` 字段，脚本会优先把它写进 Excel。
